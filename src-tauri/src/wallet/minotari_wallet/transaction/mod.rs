@@ -22,20 +22,24 @@
 
 use crate::wallet::minotari_wallet::wallet_network;
 use anyhow::anyhow;
-use log::info;
+use log::{info, warn};
 use minotari_wallet::{
     DisplayedTransaction,
     db::SqlitePool,
-    transactions::{manager::TransactionSender, one_sided_transaction::Recipient},
+    transactions::{
+        input_selector::map_change_required_error, manager::TransactionSender,
+        one_sided_transaction::Recipient,
+    },
 };
 use std::str::FromStr;
-use tari_common_types_wallet::tari_address::TariAddress;
-use tari_transaction_components_wallet::{
+use tari_common_types::tari_address::TariAddress;
+use tari_transaction_components::{
     consensus::ConsensusManager,
     key_manager::KeyManager as WalletKeyManager,
     offline_signing::{
+        ConfirmationMode, PayloadKeyPolicy, PayloadSummary,
         models::{PrepareOneSidedTransactionForSigningResult, SignedOneSidedTransactionResult},
-        sign_locked_transaction,
+        present_payload_summary, sign_locked_transaction,
     },
 };
 
@@ -118,12 +122,29 @@ impl TransactionManager {
         let network = wallet_network();
         let rules = ConsensusManager::builder(network).build();
 
+        // The confirmation step guards an air-gapped signer against a payload forged by a
+        // view-key holder. This payload was built by this process from its own database
+        // just before signing, so there is nothing to confirm interactively.
+        let summary = PayloadSummary::from_one_sided(unsigned_tx);
+        let confirmation = present_payload_summary(
+            &summary,
+            ConfirmationMode::NonInteractive,
+            &mut std::io::sink(),
+            &mut std::io::empty(),
+        )
+        .map_err(|e| anyhow!("Failed to confirm one-sided transaction: {}", e))?;
+        let confirmed = summary
+            .confirm(confirmation)
+            .map_err(|e| anyhow!("Failed to confirm one-sided transaction: {}", e))?;
+
         let signed_transaction = sign_locked_transaction(
             key_manager,
             rules.consensus_constants(0).clone(),
             network,
-            unsigned_tx,
+            confirmed,
+            &PayloadKeyPolicy::default(),
         )
+        .map_err(map_change_required_error)
         .map_err(|e| anyhow!("Failed to sign one-sided transaction: {}", e))?;
 
         Ok(signed_transaction)
@@ -134,12 +155,23 @@ impl TransactionManager {
         signed_transaction: SignedOneSidedTransactionResult,
     ) -> Result<DisplayedTransaction, anyhow::Error> {
         info!("Finalizing one-sided transaction...");
-        let displayed_transaction = self
+        let sent = self
             .transaction_sender
             .finalize_transaction_and_broadcast(signed_transaction, base_node_http_url().await?)
             .await?;
 
-        Ok(displayed_transaction)
+        // A send the node has not accepted yet is still recorded and rebroadcast
+        // automatically; it must not be sent again.
+        if !sent.accepted_by_node {
+            warn!(
+                "Transaction {} not accepted by the node yet ({}); it will be rebroadcast: {}",
+                sent.displayed_transaction.id,
+                sent.node_reason.as_deref().unwrap_or("no reason given"),
+                sent.note.as_deref().unwrap_or_default()
+            );
+        }
+
+        Ok(sent.displayed_transaction)
     }
 }
 

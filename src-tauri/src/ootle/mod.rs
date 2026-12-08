@@ -41,8 +41,8 @@ use std::{
 
 use log::{error, info, warn};
 use tari_common::configuration::Network;
-use tari_common_types_wallet::seeds::mnemonic::{Mnemonic, MnemonicLanguage};
-use tari_crypto::tari_utilities::SafePassword;
+use tari_common_types_v5::seeds::mnemonic::{Mnemonic, MnemonicLanguage};
+use tari_crypto_ootle::tari_utilities::SafePassword;
 use tari_engine_types::resource::Resource;
 use tari_ootle_common_types::optional::Optional;
 use tari_ootle_wallet_sdk::{
@@ -86,7 +86,7 @@ use crate::{
     credential_manager::CredentialManager,
     events::PinPromptContext,
     events_emitter::EventsEmitter,
-    internal_wallet::{InternalWallet, to_wallet_cipher_seed},
+    internal_wallet::InternalWallet,
     pin::PinManager,
     setup::setup_manager::{SetupManager, SetupPhase},
     tasks_tracker::TasksTrackers,
@@ -982,8 +982,22 @@ fn ootle_network(network: Network) -> OotleNetwork {
 fn l2_seed_words(
     seed: &tari_common_types::seeds::cipher_seed::CipherSeed,
 ) -> Result<SeedWords, anyhow::Error> {
-    let seed: CipherSeed = to_wallet_cipher_seed(seed)?;
+    let seed = to_ootle_cipher_seed(seed)?;
     Ok(seed.to_mnemonic(MnemonicLanguage::English, None)?)
+}
+
+/// The Ootle wallet SDK is built on tari 5.7.0-pre.8, so rebuild the L1 (tari 6.3.0) cipher
+/// seed as the SDK's `CipherSeed`. Both read and write the version 2 enciphered form under
+/// the default passphrase, so the round-trip is lossless and the seed words are the same.
+/// (`to_binary` is not usable here: tari 6.3 serializes the seed enciphered, while 5.7
+/// reads the binary as a plaintext struct.) The intermediate buffer is wiped on drop.
+fn to_ootle_cipher_seed(
+    seed: &tari_common_types::seeds::cipher_seed::CipherSeed,
+) -> Result<CipherSeed, anyhow::Error> {
+    let enciphered = seed
+        .encipher(None)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    CipherSeed::from_enciphered_bytes(&enciphered, None).map_err(|e| anyhow::anyhow!(e.to_string()))
 }
 
 /// The XTR and public identity resources every wallet knows about, copied from
@@ -1561,7 +1575,7 @@ mod tests {
 
     #[tokio::test]
     async fn unlock_is_refused_once_the_phase_that_found_the_store_stopped() {
-        let mut shutdown = tari_shutdown::Shutdown::new();
+        let shutdown = tari_shutdown::Shutdown::new();
         let signal = shutdown.to_signal();
         shutdown.trigger();
         *INSTANCE.lifecycle.lock().await = Some((TaskTracker::new(), signal));

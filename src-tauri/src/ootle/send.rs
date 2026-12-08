@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail};
 use log::warn;
-use tari_crypto::tari_utilities::ByteArray;
+use tari_crypto_ootle::tari_utilities::ByteArray;
 use tari_ootle_common_types::{Epoch, optional::Optional};
 use tari_ootle_transaction::{Transaction, TransactionId};
 use tari_ootle_wallet_sdk::{

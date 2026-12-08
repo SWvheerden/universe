@@ -69,8 +69,8 @@
 
 use super::internal_wallet::{
     InternalWallet, LegacyWalletConfig, SEED_PIN_REQUIRED, SeedNeedsPin, TariAddressType,
-    decrypt_legacy_tari_seed, previous_wallet_files, seed_proves_recorded_address,
-    wipe_and_remove_file,
+    decode_plain_tari_seed, decrypt_legacy_tari_seed, previous_wallet_files,
+    seed_proves_recorded_address, wipe_and_remove_file,
 };
 use tari_common_types::seeds::cipher_seed::CipherSeed;
 use tari_utilities::SafePassword;
@@ -134,27 +134,57 @@ async fn the_wallet_accessors_degrade_before_initialization() {
 
 // --- The seed decode has to be proven ------------------------------------------------------
 
-/// Why every plain decode is proven against the recorded address: `from_binary` is
-/// unauthenticated, so PIN-enciphered bytes come back as a structurally valid seed with
-/// different entropy. Returned unchecked, that is a different wallet address, which the user
-/// experiences as a lost wallet.
+/// Releases built on tari <= 6.0 stored a no-PIN seed as the plaintext `CipherSeed` struct,
+/// which tari 6.3 can no longer deserialize. Those seeds must still open as the same wallet.
 #[test]
-fn enciphered_bytes_decode_through_the_plain_path_into_a_different_seed() {
+fn a_seed_stored_in_the_pre_6_3_plaintext_layout_decodes_to_the_same_wallet() {
+    use tari_common_types::seeds::mnemonic::{Mnemonic, MnemonicLanguage};
+    use tari_common_types_v5::seeds::cipher_seed::CipherSeed as LegacyCipherSeed;
+    use tari_common_types_v5::seeds::mnemonic::{
+        Mnemonic as LegacyMnemonic, MnemonicLanguage as LegacyLanguage,
+    };
+
+    let legacy = LegacyCipherSeed::random();
+    let stored = legacy.to_binary().expect("legacy plaintext bytes");
+    assert!(
+        CipherSeed::from_binary(&stored).is_err(),
+        "tari 6.3 no longer reads the legacy layout itself"
+    );
+
+    let decoded = decode_plain_tari_seed(&stored).expect("decode the legacy layout");
+    assert_eq!(decoded.entropy(), legacy.entropy());
+    assert_eq!(decoded.birthday(), legacy.birthday());
+    let words = decoded
+        .to_mnemonic(MnemonicLanguage::English, None)
+        .expect("words");
+    let legacy_words = legacy
+        .to_mnemonic(LegacyLanguage::English, None)
+        .expect("legacy words");
+    assert_eq!(words.join(" ").reveal(), legacy_words.join(" ").reveal());
+}
+
+/// A no-PIN seed written now (tari 6.3 `to_binary`, enciphered under the default passphrase)
+/// round-trips through the plain decode.
+#[test]
+fn a_seed_stored_in_the_current_layout_round_trips() {
+    let seed = CipherSeed::random();
+    let stored = seed.to_binary().expect("current bytes");
+    let decoded = decode_plain_tari_seed(&stored).expect("decode the current layout");
+    assert_eq!(decoded.entropy(), seed.entropy());
+    assert_eq!(decoded.birthday(), seed.birthday());
+}
+
+/// The plain decode never turns PIN-enciphered bytes into a seed: they are authenticated
+/// under the default passphrase, which the PIN-derived MAC fails. (Before tari 6.3 they
+/// decoded into a valid-looking seed for a different wallet.)
+#[test]
+fn enciphered_bytes_do_not_decode_through_the_plain_path() {
     let seed = CipherSeed::random();
     let enciphered = seed
         .encipher(Some(SafePassword::from("1234")))
         .expect("encipher the fixture seed");
 
-    let decoded = CipherSeed::from_binary(&enciphered)
-        .expect("from_binary accepts enciphered bytes, which is the whole problem");
-
-    assert_ne!(
-        decoded.entropy(),
-        seed.entropy(),
-        "an unproven plain decode yields a different wallet"
-    );
-    // The proof the wallet uses is the derived address; entropy is what drives it.
-    assert_ne!(decoded.to_binary().ok(), seed.to_binary().ok());
+    assert!(decode_plain_tari_seed(&enciphered).is_err());
 }
 
 /// The proof `get_tari_seed` runs on every decode: derive the address from the seed in hand and

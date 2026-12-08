@@ -36,13 +36,6 @@ use tari_transaction_components::key_manager::wallet_types::{SeedWordsWallet, Wa
 use tari_transaction_components::key_manager::{
     KeyManager, SecretTransactionKeyManagerInterface, TransactionKeyManagerInterface,
 };
-// Wallet-side (tari 5.3.1) key manager types, used only for signing transactions
-// via the `minotari` crate. See `wallet::minotari_wallet::wallet_network`.
-use tari_common_types_wallet::seeds::cipher_seed::CipherSeed as WalletCipherSeed;
-use tari_transaction_components_wallet::key_manager::KeyManager as WalletKeyManager;
-use tari_transaction_components_wallet::key_manager::wallet_types::{
-    SeedWordsWallet as WalletSeedWordsWallet, WalletType as WalletWalletType,
-};
 use tari_utilities::encoding::MBase58;
 use tari_utilities::message_format::MessageFormat;
 use tari_utilities::{Hidden, SafePassword};
@@ -266,7 +259,7 @@ impl InternalWallet {
                     CipherSeed::from_enciphered_bytes(&tari_seed_binary, Some(pin_password))
                         .map_err(|_| anyhow!("Wrong PIN entered!"))?
                 } else {
-                    CipherSeed::from_binary(&tari_seed_binary)
+                    decode_plain_tari_seed(&tari_seed_binary)
                         .map_err(|e| anyhow!("Could not parse Tari Seed from binary: {e}"))?
                 };
 
@@ -437,7 +430,7 @@ impl InternalWallet {
                 Some(p) => p,
                 None => PinManager::get_validated_pin(app_handle, None).await?,
             };
-            tari_seed.encipher(Some(pin_password))?
+            tari_seed.encipher(Some(pin_password))?.to_vec()
         } else {
             tari_seed
                 .to_binary()
@@ -567,7 +560,7 @@ impl InternalWallet {
                 .await
                 .ok_or_else(|| anyhow!("Seedless Wallet does not support PIN enciphering"))?
                 .id;
-            let encrypted_tari_seed = tari_seed.encipher(Some(pin_password.clone()))?;
+            let encrypted_tari_seed = tari_seed.encipher(Some(pin_password.clone()))?.to_vec();
             InternalWallet::set_credentials(
                 app_handle,
                 wallet_id.clone(),
@@ -652,7 +645,7 @@ impl InternalWallet {
         };
         let encrypted_tari_seed = {
             // Encrypt Tari Seed with PIN
-            let encrypted_tari_seed = tari_seed.encipher(Some(pin_password))?;
+            let encrypted_tari_seed = tari_seed.encipher(Some(pin_password))?.to_vec();
             InternalWallet::set_credentials(
                 app_handle,
                 wallet_id,
@@ -804,7 +797,7 @@ impl InternalWallet {
                         }
                     } else {
                         // Seed not yet encrypted with PIN
-                        CipherSeed::from_binary(&encrypted_tari_seed)
+                        decode_plain_tari_seed(&encrypted_tari_seed)
                             .map_err(|e| anyhow!("Could not parse Tari Seed from binary: {e}"))?
                     };
                     let wallet_details = InternalWallet::get_tari_wallet_details(
@@ -1031,9 +1024,9 @@ impl InternalWallet {
     pub async fn get_key_manager(
         app_handle: &AppHandle,
         pin_context: Option<PinPromptContext>,
-    ) -> Result<WalletKeyManager, anyhow::Error> {
+    ) -> Result<KeyManager, anyhow::Error> {
         let signing_wallet = Self::get_signing_wallet(app_handle, pin_context).await?;
-        WalletKeyManager::new(signing_wallet).map_err(|e| anyhow!(e.to_string()))
+        KeyManager::new(signing_wallet).map_err(|e| anyhow!(e.to_string()))
     }
 
     /// The full (spend-capable) wallet rebuilt from the stored seed, raising the PIN
@@ -1042,17 +1035,15 @@ impl InternalWallet {
     pub async fn get_signing_wallet(
         app_handle: &AppHandle,
         pin_context: Option<PinPromptContext>,
-    ) -> Result<WalletWalletType, anyhow::Error> {
+    ) -> Result<WalletType, anyhow::Error> {
         let tari_wallet_details = Self::tari_wallet_details().await;
 
         if tari_wallet_details.is_some() {
             let tari_cipher_seed = Self::get_tari_seed_with_prompt(app_handle, pin_context).await?;
-            let wallet_cipher_seed = to_wallet_cipher_seed(&tari_cipher_seed)?;
-
-            let seed_words_wallet = WalletSeedWordsWallet::construct_new(wallet_cipher_seed)
+            let seed_words_wallet = SeedWordsWallet::construct_new(tari_cipher_seed)
                 .map_err(|e| anyhow!(e.to_string()))?;
 
-            Ok(WalletWalletType::SeedWords(seed_words_wallet))
+            Ok(WalletType::SeedWords(seed_words_wallet))
         } else {
             Err(anyhow!(
                 "Seedless Wallet does not support Key Manager extraction"
@@ -1156,7 +1147,7 @@ impl InternalWallet {
         let primary = if pin_provided {
             CipherSeed::from_enciphered_bytes(&encrypted_tari_seed, pin_password).ok()
         } else {
-            CipherSeed::from_binary(&encrypted_tari_seed).ok()
+            decode_plain_tari_seed(&encrypted_tari_seed).ok()
         };
         if let Some(seed) = primary
             && seed_proves_recorded_address(&seed, recorded.as_ref()).await != Some(false)
@@ -1167,7 +1158,7 @@ impl InternalWallet {
         // The stored bytes can be in the other form than the PIN state says. That decode is only
         // trusted when the recorded address proves it, so a wrong seed is never returned.
         let secondary = if pin_provided {
-            CipherSeed::from_binary(&encrypted_tari_seed).ok()
+            decode_plain_tari_seed(&encrypted_tari_seed).ok()
         } else {
             CipherSeed::from_enciphered_bytes(&encrypted_tari_seed, None).ok()
         };
@@ -1693,14 +1684,29 @@ fn zero_fill(path: &Path, len: u64, chunk_len: usize) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// The `minotari` signing crate and the Ootle wallet SDK use tari 5.7.0-pre.8, so rebuild
-/// the cipher seed as a wallet-side `CipherSeed`. The binary form is identical across the
-/// two versions (CIPHER_SEED_VERSION == 2), so this round-trip is lossless. The
-/// intermediate buffer is the master entropy in the clear, so it is wiped on drop rather
-/// than left in the heap.
-pub fn to_wallet_cipher_seed(seed: &CipherSeed) -> Result<WalletCipherSeed, anyhow::Error> {
-    WalletCipherSeed::from_binary(&Zeroizing::new(
-        seed.to_binary().map_err(|e| anyhow!(e.to_string()))?,
-    ))
-    .map_err(|e| anyhow!(e.to_string()))
+/// Byte length of a seed stored by a release built on tari <= 6.0: the bincode of the
+/// plaintext `CipherSeed` struct (version, birthday, entropy, salt).
+const LEGACY_PLAIN_TARI_SEED_BYTES: usize = 1 + 2 + 16 + 5;
+
+/// Decode a Tari seed stored without a PIN.
+///
+/// Releases built on tari <= 6.0 stored `CipherSeed::to_binary()`, the plaintext struct.
+/// tari 6.3 serializes the seed enciphered under the default passphrase instead and can no
+/// longer read the old layout, so the legacy layout is read with the tari 5.7 crate (whose
+/// `CipherSeed` still has it) and carried over through the version 2 enciphered form, which
+/// both versions share. Anything else is read as the current (authenticated) form.
+pub(crate) fn decode_plain_tari_seed(bytes: &[u8]) -> Result<CipherSeed, anyhow::Error> {
+    if bytes.len() == LEGACY_PLAIN_TARI_SEED_BYTES {
+        use tari_common_types_v5::seeds::cipher_seed::CipherSeed as LegacyCipherSeed;
+        let legacy = LegacyCipherSeed::from_binary(bytes)
+            .map_err(|e| anyhow!("Could not parse legacy Tari seed: {e}"))?;
+        let enciphered = Zeroizing::new(
+            legacy
+                .encipher(None)
+                .map_err(|e| anyhow!("Could not convert legacy Tari seed: {e}"))?,
+        );
+        return CipherSeed::from_enciphered_bytes(&enciphered, None)
+            .map_err(|e| anyhow!("Could not convert legacy Tari seed: {e}"));
+    }
+    CipherSeed::from_binary(bytes).map_err(|e| anyhow!("Could not parse Tari seed: {e}"))
 }

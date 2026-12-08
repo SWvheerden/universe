@@ -54,8 +54,9 @@ use crate::{
     },
 };
 use log::{error, info, warn};
+use minotari_wallet::db::SqliteConnectionManager;
 use minotari_wallet::{
-    DisplayedTransaction, PauseReason, ProcessingEvent, ScanMode, ScanStatusEvent, Scanner,
+    DisplayedTransaction, EventReceiver, ProcessingEvent, ScanMode, ScanStatusEvent, Scanner,
     TransactionHistoryService,
     db::{
         AccountBalance, AccountRow, DbBurnProof, get_account_by_name,
@@ -80,7 +81,7 @@ use minotari_wallet::{
     },
 };
 use r2d2::PooledConnection;
-use r2d2_sqlite::{SqliteConnectionManager, rusqlite::Connection};
+use rusqlite::Connection;
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -92,10 +93,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tari_common::configuration::Network;
-use tari_common_types_wallet::transaction::TxId;
-use tari_common_wallet::configuration::Network as WalletNetwork;
-use tari_transaction_components_wallet::rpc::models::{TxLocation, TxSubmissionResponse};
-use tari_transaction_components_wallet::tari_amount::MicroMinotari as WalletMicroMinotari;
+use tari_common_types::transaction::TxId;
+use tari_transaction_components::rpc::models::{TxLocation, TxSubmissionResponse};
+use tari_transaction_components::tari_amount::MicroMinotari as WalletMicroMinotari;
 use tauri::{AppHandle, Manager};
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
@@ -119,19 +119,10 @@ pub(crate) async fn base_node_http_url() -> Result<String, anyhow::Error> {
     Ok(app_state.node_manager.get_http_api_url().await)
 }
 
-/// The `minotari` wallet crate depends on tari 5.7.0-pre.8, while the rest of the app
-/// uses tari v6.0.1-pre.0. Derive the wallet-side network from the app's
-/// canonical network so the two can never diverge (e.g. sending to the wrong
-/// network). The variant sets are identical across both versions.
-pub(crate) fn wallet_network() -> WalletNetwork {
-    match Network::get_current_or_user_setting_or_default() {
-        Network::MainNet => WalletNetwork::MainNet,
-        Network::StageNet => WalletNetwork::StageNet,
-        Network::NextNet => WalletNetwork::NextNet,
-        Network::LocalNet => WalletNetwork::LocalNet,
-        Network::Igor => WalletNetwork::Igor,
-        Network::Esmeralda => WalletNetwork::Esmeralda,
-    }
+/// The network the `minotari` wallet crate signs and scans for: always the app's
+/// canonical network, so the two can never diverge (e.g. sending to the wrong network).
+pub(crate) fn wallet_network() -> Network {
+    Network::get_current_or_user_setting_or_default()
 }
 static REQUIRED_CONFIRMATIONS: u64 = 3;
 
@@ -464,7 +455,14 @@ impl MinotariWalletManager {
         // The node URL is captured at start; a node switch takes effect on the next wallet phase restart.
         let client = WalletHttpClient::new(base_node_http_url().await?.parse()?)?;
         let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
-        let handle = BurnProofWorker::new(pool, client, Self::burn_proofs_dir()?).run(shutdown_rx);
+        let handle = BurnProofWorker::new(
+            pool,
+            client,
+            Self::burn_proofs_dir()?,
+            wallet_network(),
+            REQUIRED_CONFIRMATIONS,
+        )?
+        .run(shutdown_rx);
         *INSTANCE.burn_proof_handle.write().await = Some(handle);
         info!(target: LOG_TARGET, "Burn proof worker spawned.");
 
@@ -878,10 +876,7 @@ impl MinotariWalletManager {
         }
     }
 
-    async fn process_scan_events(
-        mut rx: tokio::sync::mpsc::UnboundedReceiver<ProcessingEvent>,
-        generation: u64,
-    ) {
+    async fn process_scan_events(mut rx: EventReceiver, generation: u64) {
         while let Some(event) = rx.recv().await {
             // A superseded loop's blocks and balances belong to a wallet that no
             // longer exists. Keep draining so the scan future is not left writing
@@ -1120,22 +1115,20 @@ impl MinotariWalletManager {
                 );
             }
             ScanStatusEvent::MoreBlocksAvailable { .. } => {}
-            // Every cycle ends with `MaxBlocksReached`: the loop above starts the next
-            // one at once, so it is a progress marker, not a stall.
-            ScanStatusEvent::Paused {
+            // Every cycle ends with `BudgetExhausted` (the `max_blocks` limit): the loop
+            // above starts the next one at once, so it is a progress marker, not a stall.
+            ScanStatusEvent::BudgetExhausted {
                 last_scanned_height,
-                reason: PauseReason::MaxBlocksReached { limit },
+                tip_height,
                 ..
             } => {
-                let tip_height = Self::get_chain_tip_height();
                 info!(
                     target: LOG_TARGET_STATUSES,
-                    "Scan cycle of {limit} blocks done at height {last_scanned_height} of {tip_height}, starting the next cycle"
+                    "Scan cycle of {SCAN_MAX_BLOCKS_PER_CYCLE} blocks done at height {last_scanned_height} of {tip_height}, starting the next cycle"
                 );
             }
-            ScanStatusEvent::Paused {
+            ScanStatusEvent::Cancelled {
                 last_scanned_height,
-                reason: PauseReason::Cancelled,
                 ..
             } => {
                 info!(
@@ -1392,7 +1385,13 @@ fn record_burn_broadcast(
     submitted: Result<TxSubmissionResponse, anyhow::Error>,
 ) -> Result<(), anyhow::Error> {
     match submitted {
-        Ok(r) if r.accepted => Ok(mark_completed_transaction_as_broadcasted(conn, tx_id, 1)?),
+        // `attempts` counts broadcasts the node did not accept, so an accepted one is 0.
+        Ok(r) if r.accepted => {
+            if !mark_completed_transaction_as_broadcasted(conn, tx_id, 0)? {
+                warn!(target: LOG_TARGET, "Burn {tx_id} moved on before it could be marked broadcast");
+            }
+            Ok(())
+        }
         Ok(r) => {
             let reason = r.rejection_reason.to_string();
             mark_completed_transaction_as_rejected(conn, tx_id, &reason)?;
